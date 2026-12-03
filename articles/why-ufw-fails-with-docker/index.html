@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Why Host Firewalls Silently Fail Around Docker (And Why DOCKER-USER Beats iptables: false) | Jobin J R</title>
+  <meta name="description" content="Why ufw deny leaves published Docker ports exposed to the public internet, why disabling Docker's iptables management creates worse problems, and the three-layer pattern that actually locks down Linux backends.">
+  <meta name="author" content="Jobin J R">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="theme-color" content="#0b0f14">
+  <link rel="canonical" href="https://jobin-jr.github.io/articles/why-ufw-fails-with-docker/">
+
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://jobin-jr.github.io/articles/why-ufw-fails-with-docker/">
+  <meta property="og:title" content="Why Host Firewalls Silently Fail Around Docker (And Why DOCKER-USER Beats iptables: false)">
+  <meta property="og:description" content="A practical look at why ufw rules miss published Docker ports on Linux, why iptables: false is the wrong fix, and how bind addresses, internal bridges, and DOCKER-USER solve it cleanly.">
+  <meta property="og:image" content="https://jobin-jr.github.io/og-card.png">
+
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14' stroke='%2310b981' stroke-width='3'/%3E%3Ctext x='13' y='43' fill='%2334d399' font-family='monospace' font-size='28' font-weight='700'%3E%3E_%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../" aria-label="Jobin J R Home">
+        <span class="brand-prompt" aria-hidden="true">&gt;_</span>
+        <span class="brand-name">jobin-jr</span>
+        <span class="brand-tag">/ops</span>
+      </a>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="../../#proof">Live Proof</a>
+        <a href="../../#runbooks">Runbooks</a>
+        <a href="../../#stack">Stack</a>
+        <a href="../../#contact">Contact</a>
+      </nav>
+      <a class="btn btn-sm btn-primary header-cta" href="https://github.com/jobin-jr/cloud-devops-lab">View Lab Repo</a>
+    </div>
+  </header>
+
+  <main id="main" class="article-wrap article-prose">
+    <div class="article-meta">
+      <span class="tag tag-emerald">Opinion &amp; Architecture</span>
+      <span>By Jobin J R</span>
+      <span>Linux Networking &amp; Docker Security</span>
+    </div>
+
+    <h1>Why Host Firewalls Silently Fail Around Docker (And Why <code>DOCKER-USER</code> Beats <code>iptables: false</code>)</h1>
+
+    <p class="article-lead">
+      One of the easiest ways to leak a backend database or internal TCP service onto Shodan is to trust <code>ufw status</code> on an Ubuntu VPS running Docker. Everything on the terminal tells you the port is blocked. An external port scan from another network tells a very different story.
+    </p>
+
+    <h2>The False Sense of Security in <code>ufw status</code></h2>
+    <p>
+      Suppose you spin up an Ubuntu server, lock SSH down, enable UFW with a default-deny incoming policy, and allow only ports <code>80</code> and <code>443</code>. Then you launch a quick Compose file with <code>ports: ["6379:6379"]</code> for Redis or <code>ports: ["8000:8000"]</code> for an internal Python API so another service can reach it during testing.
+    </p>
+    <p>
+      If you run <code>sudo ufw status verbose</code>, UFW reports that only <code>22</code>, <code>80</code>, and <code>443</code> are allowed in. Yet anyone on the public internet can connect directly to your VPS IP on port <code>6379</code> or <code>8000</code>.
+    </p>
+    <pre><code># On the Ubuntu host, UFW looks locked down:
+$ sudo ufw status
+Status: active
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW       Anywhere
+443/tcp                    ALLOW       Anywhere
+
+# Yet from an external machine outside the VPS:
+$ nc -zv 203.0.113.10 6379
+Connection to 203.0.113.10 6379 port [tcp/redis] succeeded!</code></pre>
+    <p>
+      This happens because UFW primarily filters host-bound traffic in the <code>INPUT</code> chain. When you publish a container port with <code>-p 6379:6379</code>, Docker inserts Destination NAT (DNAT) rules inside the <code>nat</code> table's <code>PREROUTING</code> chain. Incoming packets get rewritten to the container's bridge IP before they ever touch <code>INPUT</code>, and instead traverse the <code>FORWARD</code> chain, where Docker injects its own rules ahead of UFW's chains.
+    </p>
+
+    <h2>Why <code>"iptables": false</code> Is Usually the Wrong Fix</h2>
+    <p>
+      The most common Stack Overflow answer to this problem is to edit <code>/etc/docker/daemon.json</code>, set <code>"iptables": false</code>, and restart the Docker daemon. In my opinion, that cure is worse than the bug on almost every production Linux node.
+    </p>
+    <p>
+      Turning off Docker's iptables management also disables outbound masquerading (SNAT) for bridge networks. Suddenly your containers cannot pull packages during builds, webhook workers fail to reach external HTTPS endpoints, and container-to-container routing breaks after every reboot unless you maintain fragile custom NAT scripts yourself. Fight the container runtime's networking model and you will spend the next outage debugging your own glue scripts at 2 AM.
+    </p>
+
+    <div class="article-callout">
+      <strong>Rule of thumb:</strong> Never disable Docker's NAT management just to hide a port. Stop publishing internal ports onto <code>0.0.0.0</code> in the first place, and filter genuine cross-host traffic in <code>DOCKER-USER</code>.
+    </div>
+
+    <h2>A Cleaner Three-Layer Pattern for Production VPS Nodes</h2>
+    <p>
+      Across my own containerized edge stacks and private multi-VPS backends, three small habits eliminate this class of exposure completely without breaking Docker's networking:
+    </p>
+
+    <h3>1. Put pure internal services on an <code>internal: true</code> bridge with zero <code>ports:</code></h3>
+    <p>
+      If Redis or PostgreSQL only talks to a FastAPI container on the same host, it should never have a <code>ports:</code> block at all. On <a href="https://lab.euprac.xyz">lab.euprac.xyz</a>, our Redis 7 cache sits on an isolated Compose network marked <code>internal: true</code>. Nginx reaches FastAPI on an edge bridge, FastAPI reaches Redis on the internal data bridge, and the host network stack never binds port <code>6379</code> anywhere.
+    </p>
+    <pre><code>services:
+  cache:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    networks:
+      - data-net   # No ports: block at all
+
+networks:
+  data-net:
+    driver: bridge
+    internal: true</code></pre>
+
+    <h3>2. Bind host-local upstreams explicitly to <code>127.0.0.1</code> or a WireGuard interface IP</h3>
+    <p>
+      Docker's shorthand <code>"8000:8000"</code> implicitly means <code>0.0.0.0:8000:8000</code>. If a host-level Nginx reverse proxy or local monitoring check needs access, bind explicitly to loopback: <code>"127.0.0.1:8000:8000"</code>. If a backend container only accepts traffic from a public edge proxy over a private WireGuard tunnel (<code>wg0</code>), bind to the WireGuard IP directly (for example, <code>"10.10.0.2:25565:25565"</code>).
+    </p>
+
+    <h3>3. Enforce interface-level allowlists in <code>DOCKER-USER</code></h3>
+    <p>
+      Unlike the <code>DOCKER</code> chain, which the daemon overwrites whenever containers start or stop, Linux packets routed into containers always pass through <code>DOCKER-USER</code> first, and Docker leaves your rules there intact. When a backend node must publish a port for a remote proxy over WireGuard, locking down the public NIC (such as <code>eth0</code>) inside <code>DOCKER-USER</code> gives you a hard kernel backstop even if someone later writes a sloppy Compose file:
+    </p>
+    <pre><code># Allow established return traffic and private WireGuard (wg0) ingress,
+# but drop direct public eth0 traffic trying to reach backend container port 25565:
+sudo iptables -I DOCKER-USER -i eth0 -p tcp --dport 25565 -j DROP
+sudo iptables -I DOCKER-USER -i wg0 -p tcp --dport 25565 -j ACCEPT
+sudo iptables -I DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN</code></pre>
+
+    <h2>Always Verify From Outside the Box</h2>
+    <p>
+      Reading firewall configs on the server itself only proves what you intended to block, not what the kernel is actually routing. After any Compose change, run <code>ss -tulpn</code> on the host to check for unexpected <code>0.0.0.0</code> listeners, inspect <code>sudo iptables -S DOCKER-USER</code>, and run a quick TCP check against the public IP from a separate machine before calling the deployment finished.
+    </p>
+
+    <div class="article-footer">
+      <span>Written by <strong>Jobin J R</strong> · <a href="https://jobin-jr.github.io">jobin-jr.github.io</a></span>
+      <a href="https://github.com/jobin-jr/cloud-devops-lab/tree/main/docs/runbooks">Read More Production Runbooks →</a>
+    </div>
+  </main>
+</body>
+</html>
