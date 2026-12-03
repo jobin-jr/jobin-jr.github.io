@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Serving HTML and JSON Safely in Python FastAPI Without Breaking Proxy Caches | Jobin J R</title>
+  <meta name="description" content="A step-by-step Python 3.11+ tutorial on HTTP content negotiation in FastAPI, preventing CDN variant cache poisoning with Vary: Accept, and testing routes with pytest and httpx.">
+  <meta name="author" content="Jobin J R">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="theme-color" content="#0b0f14">
+  <link rel="canonical" href="https://jobin-jr.github.io/articles/fastapi-content-negotiation-vary-cache/">
+
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://jobin-jr.github.io/articles/fastapi-content-negotiation-vary-cache/">
+  <meta property="og:title" content="Serving HTML and JSON Safely in Python FastAPI Without Breaking Proxy Caches">
+  <meta property="og:description" content="Learn how to route HTML browsers and JSON CLI clients from one FastAPI endpoint safely using Accept headers, Vary: Accept, and parameterized pytest tests.">
+  <meta property="og:image" content="https://jobin-jr.github.io/og-card.png">
+
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14' stroke='%2310b981' stroke-width='3'/%3E%3Ctext x='13' y='43' fill='%2334d399' font-family='monospace' font-size='28' font-weight='700'%3E%3E_%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../" aria-label="Jobin J R Home">
+        <span class="brand-prompt" aria-hidden="true">&gt;_</span>
+        <span class="brand-name">jobin-jr</span>
+        <span class="brand-tag">/ops</span>
+      </a>
+      <nav class="nav" aria-label="Primary navigation">
+        <a href="../../#proof">Live Proof</a>
+        <a href="../../#runbooks">Runbooks</a>
+        <a href="../../#stack">Stack</a>
+        <a href="../../#contact">Contact</a>
+      </nav>
+      <a class="btn btn-sm btn-primary header-cta" href="https://github.com/jobin-jr/cloud-devops-lab">View Lab Repo</a>
+    </div>
+  </header>
+
+  <main id="main" class="article-wrap article-prose">
+    <div class="article-meta">
+      <span class="tag tag-sky">Python 3.11+ Tutorial</span>
+      <span>By Jobin J R</span>
+      <span>FastAPI, HTTP Caching &amp; pytest</span>
+    </div>
+
+    <h1>Serving HTML and JSON Safely in Python FastAPI Without Breaking Proxy Caches</h1>
+
+    <p class="article-lead">
+      When you build an internal Python status service or an API gateway, you often want the root URL (<code>/</code>) to do two jobs cleanly: render a readable HTML status page when opened in a web browser, and return structured JSON when queried by <code>curl</code> or monitoring scripts. By the end of this tutorial, you will build a content-negotiated FastAPI endpoint in Python 3.11+, prevent CDN cache mix-ups with proper HTTP headers, and verify every client scenario using <code>pytest</code>.
+    </p>
+
+    <h2>Why Naive Content Negotiation Breaks Behind a Reverse Proxy</h2>
+    <p>
+      At first glance, switching responses in FastAPI looks like a three-line check on the incoming <code>Accept</code> header. In local development on <code>127.0.0.1:8000</code>, a quick check works fine. Trouble starts the moment you deploy your service behind Nginx or Cloudflare.
+    </p>
+    <p>
+      Two subtle edge cases catch developers off guard:
+    </p>
+    <ul>
+      <li><strong>Wildcard <code>Accept</code> headers:</strong> Command-line tools like <code>curl</code> send <code>Accept: */*</code> by default, whereas web browsers send a long list such as <code>text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8</code>. Your routing logic needs deterministic rules when both wildcards and explicit media types appear.</li>
+      <li><strong>Variant cache collisions:</strong> Shared proxy caches key responses by URL path unless told otherwise. If you omit <code>Vary: Accept</code> (or allow caching on a dynamic status route), an automated <code>curl</code> probe can cache a JSON payload at the CDN edge, causing the next engineer who opens the URL in Firefox or Chrome to see raw JSON instead of the HTML dashboard.</li>
+    </ul>
+
+    <h2>Step 1: Set Up Your Python Virtual Environment</h2>
+    <p>
+      Create a clean project directory, initialize a Python 3.11+ virtual environment, and install FastAPI alongside Uvicorn, <code>pytest</code>, and <code>httpx</code>. Note that FastAPI's <code>TestClient</code> relies on <code>httpx</code> under the hood, so installing it upfront avoids an import error when you run your tests.
+    </p>
+    <pre><code>$ mkdir fastapi-content-negotiation &amp;&amp; cd fastapi-content-negotiation
+$ python3 -m venv .venv
+$ source .venv/bin/activate
+(.venv) $ python -m pip install "fastapi>=0.110" "uvicorn[standard]>=0.28" pytest httpx</code></pre>
+
+    <h2>Step 2: Write the Content-Negotiation Helper and Route</h2>
+    <p>
+      Instead of stuffing header string checks directly inside your route function, extract a small, single-purpose helper function named <code>prefers_html()</code>. Create a file called <code>app.py</code> and add the following code:
+    </p>
+    <pre><code>from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+app = FastAPI(title="Edge Status Service")
+
+SAFE_CACHE_HEADERS = {
+    "Cache-Control": "no-store, must-revalidate",
+    "Vary": "Accept",
+}
+
+
+def prefers_html(request: Request) -> bool:
+    """Return True when the caller is a browser requesting an HTML document."""
+    accept = request.headers.get("accept", "").lower()
+    sec_fetch_dest = request.headers.get("sec-fetch-dest", "").lower()
+
+    if "application/json" in accept and "text/html" not in accept:
+        return False
+    return "text/html" in accept or sec_fetch_dest == "document"
+
+
+@app.get("/")
+def root_status(request: Request):
+    if prefers_html(request):
+        html = "&lt;!doctype html&gt;&lt;html&gt;&lt;body&gt;&lt;h1&gt;Service Online&lt;/h1&gt;&lt;/body&gt;&lt;/html&gt;"
+        return HTMLResponse(content=html, headers=SAFE_CACHE_HEADERS)
+
+    return JSONResponse(
+        content={"status": "online", "service": "edge-gateway"},
+        headers=SAFE_CACHE_HEADERS,
+    )</code></pre>
+    <p>
+      Here is how each piece of <code>app.py</code> protects your endpoint:
+    </p>
+    <ul>
+      <li><strong>Explicit JSON wins first:</strong> If a frontend script calls <code>fetch("/", { headers: { Accept: "application/json" } })</code> from inside a browser, the first <code>if</code> branch ensures it still receives JSON even though the request came from a browser session.</li>
+      <li><strong>Browser navigation detection:</strong> Checking both <code>"text/html" in accept</code> and modern browsers' <code>Sec-Fetch-Dest: document</code> header routes top-level tab navigation to <code>HTMLResponse</code>, while plain <code>curl</code> (<code>Accept: */*</code>) falls through cleanly to <code>JSONResponse</code>.</li>
+      <li><strong>Explicit cache safety:</strong> Attaching <code>SAFE_CACHE_HEADERS</code> to both branches instructs upstream proxies never to serve a JSON cached variant to an HTML reader.</li>
+    </ul>
+
+    <h2>Step 3: Verify Headers Interactively With Uvicorn and <code>curl</code></h2>
+    <p>
+      Start the local ASGI server with Uvicorn in one terminal window:
+    </p>
+    <pre><code>(.venv) $ uvicorn app:app --port 8000</code></pre>
+    <p>
+      In a second terminal, test both default CLI behavior and simulated browser navigation using <code>curl -i</code> so you can inspect the HTTP response headers alongside the body:
+    </p>
+    <pre><code># 1. Default CLI request (sends Accept: */*) -> returns JSON
+$ curl -i http://127.0.0.1:8000/
+HTTP/1.1 200 OK
+content-type: application/json
+cache-control: no-store, must-revalidate
+vary: Accept
+
+{"status":"online","service":"edge-gateway"}
+
+# 2. Browser-style Accept header -> returns HTML
+$ curl -i -H "Accept: text/html" http://127.0.0.1:8000/
+HTTP/1.1 200 OK
+content-type: text/html; charset=utf-8
+cache-control: no-store, must-revalidate
+vary: Accept
+
+&lt;!doctype html&gt;&lt;html&gt;&lt;body&gt;&lt;h1&gt;Service Online&lt;/h1&gt;&lt;/body&gt;&lt;/html&gt;</code></pre>
+    <p>
+      This exact pattern powers the live root endpoint on <a href="https://lab.euprac.xyz">lab.euprac.xyz</a> behind Cloudflare and Nginx.
+    </p>
+
+    <h2>Step 4: Lock In the Behavior With Parameterized <code>pytest</code> Tests</h2>
+    <p>
+      Header routing rules are easy to break during future refactors unless an automated test checks every combination. Create <code>test_app.py</code> next to <code>app.py</code> and use <code>@pytest.mark.parametrize</code> to test all four caller profiles in one concise function:
+    </p>
+    <pre><code>import pytest
+from fastapi.testclient import TestClient
+from app import app
+
+client = TestClient(app)
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_content_type"),
+    [
+        ({"Accept": "application/json"}, "application/json"),
+        ({"Accept": "*/*"}, "application/json"),
+        (
+            {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"},
+            "text/html",
+        ),
+        ({"Accept": "*/*", "Sec-Fetch-Dest": "document"}, "text/html"),
+    ],
+)
+def test_root_content_negotiation(headers, expected_content_type):
+    response = client.get("/", headers=headers)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(expected_content_type)
+    assert "Accept" in response.headers.get("vary", "")</code></pre>
+    <p>
+      Notice two small details in those assertions: <code>HTMLResponse</code> sets <code>content-type</code> to <code>text/html; charset=utf-8</code>, so checking <code>.startswith(expected_content_type)</code> avoids brittle failures over the charset parameter. And asserting <code>"Accept" in response.headers.get("vary", "")</code> guarantees no future edit accidentally strips your proxy cache header.
+    </p>
+    <p>
+      Run <code>pytest</code> from your virtual environment to confirm all four cases pass:
+    </p>
+    <pre><code>(.venv) $ pytest -v
+======================== test session starts ========================
+collected 4 items
+
+test_app.py::test_root_content_negotiation[headers0-application/json] PASSED
+test_app.py::test_root_content_negotiation[headers1-application/json] PASSED
+test_app.py::test_root_content_negotiation[headers2-text/html] PASSED
+test_app.py::test_root_content_negotiation[headers3-text/html] PASSED
+========================= 4 passed in 0.18s =========================</code></pre>
+
+    <div class="article-callout">
+      <strong>When to prefer separate URLs instead:</strong> Content negotiation on <code>/</code> is great for lightweight status dashboards and developer gateways, but for versioned production APIs, dedicated deterministic routes like <code>/api/v1/status</code> and <code>/dashboard</code> remain easier to document in OpenAPI schemas. Offering both gives humans and automation a smooth experience.
+    </div>
+
+    <div class="article-footer">
+      <span>Written by <strong>Jobin J R</strong> · <a href="https://jobin-jr.github.io">jobin-jr.github.io</a></span>
+      <a href="https://github.com/jobin-jr/cloud-devops-lab">Inspect Full FastAPI Lab Source →</a>
+    </div>
+  </main>
+</body>
+</html>
