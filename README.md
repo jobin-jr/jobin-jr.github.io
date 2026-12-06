@@ -5,6 +5,6 @@ Static dark-mode SRE & Linux infrastructure portfolio for **Jobin J R** (Kerala,
 - **Live Portfolio:** https://jobin-jr.github.io
 - **Live Edge Lab:** https://lab.euprac.xyz
 - **Infrastructure & Runbooks Repo:** https://github.com/jobin-jr/cloud-devops-lab
-- **Contact:** `jobinxd04@gmail.com` | Discord: `tiozero.ops`
+- **Contact:** `jobinjohnreena@gmail.com` | Discord: `tiozero.ops`
 
 Built with pure semantic HTML5, CSS3, and minimal progressive-enhancement JavaScript (zero build step, zero tracking scripts).
